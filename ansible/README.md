@@ -93,9 +93,11 @@ is skipped. A marker file prevents a later run with kubelet stopped from
 repeating the destructive etcd cleanup. At the end the role checks that
 Services and Pods have no IPv4 addresses.
 
-Set `ipv6_wait_machine_config: true` to also patch MachineConfig objects and
+Set `ipv6_sync_machine_config: true` to also patch MachineConfig objects and
 MCD's local currentconfig and wait for all ClusterOperators and
-MachineConfigPools. That keeps MCO healthy but can reboot the node during the
-run. With the default `false`, MCO is not synced and may stay degraded.
+MachineConfigPools. Changing MachineConfigs can make MCO reboot the node, so
+this single-play flow can lose SSH and fail during verification. With the
+default `false`, only kubelet files are written; MCO is not synced, may stay
+degraded, and the role prints a warning.
 
 Pods get no IPv4 connectivity; IPv4-only endpoints need NAT64.

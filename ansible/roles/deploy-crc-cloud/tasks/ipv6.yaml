@@ -283,8 +283,8 @@
         - name: Delete stale node and node lease from etcd
           ansible.builtin.command: "{{ _etcdctl }} del {{ item }}"
           loop:
-            - /kubernetes.io/minions/crc
-            - /kubernetes.io/leases/kube-node-lease/crc
+            - "/kubernetes.io/minions/{{ ansible_fqdn }}"
+            - "/kubernetes.io/leases/kube-node-lease/{{ ansible_fqdn }}"
           changed_when: true
 
         - name: Delete CNO applied configuration and rendered OVN-K config
@@ -311,7 +311,7 @@
         # Keep every MachineConfig copy aligned with the file written below,
         # otherwise MCD reports an on-disk mismatch and stops rolling MCO.
         - name: Set pull secret in MachineConfigs in etcd
-          when: ipv6_wait_machine_config | bool
+          when: ipv6_sync_machine_config | bool
           ansible.builtin.shell: |
             set -eu
             src="data:,{{ openshift_pull_secret | urlencode }}"
@@ -332,7 +332,7 @@
         # The rendered MachineConfig carries the old IPv4 clusterDNS; update
         # all copies so MCD validation matches /etc/kubernetes/kubelet.conf.
         - name: Set IPv6 cluster DNS in MachineConfigs in etcd
-          when: ipv6_wait_machine_config | bool
+          when: ipv6_sync_machine_config | bool
           ansible.builtin.shell: |
             set -eu
             for key in $({{ _etcdctl }} get --prefix /kubernetes.io/machineconfiguration.openshift.io/machineconfigs/ --keys-only | grep -v '^$'); do
@@ -381,7 +381,7 @@
     # MCD validates on-disk files against this local cache from the bundle,
     # not only against the MachineConfig objects in etcd
     - name: Sync pull secret and IPv6 cluster DNS in MCD current config
-      when: ipv6_wait_machine_config | bool
+      when: ipv6_sync_machine_config | bool
       ansible.builtin.shell: |
         set -eu
         python3 - <<'PY'

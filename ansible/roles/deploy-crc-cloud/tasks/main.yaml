@@ -114,3 +114,10 @@
 - name: Verify IPv6 cluster state
   when: use_ipv6 | bool
   ansible.builtin.include_tasks: verify_ipv6_cluster.yaml
+
+- name: Warn about unsynced MachineConfig on IPv6 switch
+  when: use_ipv6 | bool and not (ipv6_sync_machine_config | bool)
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: ipv6_sync_machine_config is false; MachineConfig state was not
+      synced for IPv6 and the machine-config ClusterOperator may stay Degraded.

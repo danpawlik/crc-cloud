@@ -1,12 +1,12 @@
 ---
 - name: Wait for all cluster operators
-  when: ipv6_wait_machine_config | bool
+  when: ipv6_sync_machine_config | bool
   vars:
     wait_components: ".*"
   ansible.builtin.include_tasks: wait_cluster_become_healthy.yaml
 
 - name: Wait for machine config pools to finish updating
-  when: ipv6_wait_machine_config | bool
+  when: ipv6_sync_machine_config | bool
   ansible.builtin.shell: |
     set -o pipefail
     oc get mcp -o custom-columns='UPDATED:.status.conditions[?(@.type=="Updated")].status,UPDATING:.status.conditions[?(@.type=="Updating")].status,DEGRADED:.status.conditions[?(@.type=="Degraded")].status' --no-headers |

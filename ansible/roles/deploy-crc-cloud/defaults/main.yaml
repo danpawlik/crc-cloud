@@ -48,6 +48,7 @@ ipv6_cluster_host_prefix: 64
 ipv6_service_network: "2620:cf:cf:cf03::/112"
 # 10th address of ipv6_service_network, the IP the DNS operator gives dns-default
 ipv6_cluster_dns: "2620:cf:cf:cf03::a"
-# Sync MCO MachineConfigs and wait for MachineConfigPools. Enabling this can
-# reboot the node; when false, files are copied directly and MCO may stay degraded.
-ipv6_wait_machine_config: false
+# Sync MCO MachineConfigs and wait for MachineConfigPools. This changes the
+# rendered config so MCO may reboot the node and the play can lose SSH;
+# when false, files are copied directly and MCO may stay degraded.
+ipv6_sync_machine_config: false
