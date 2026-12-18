@@ -34,3 +34,20 @@ ca_validity: 3650
 
 # workaround for images, with expired CA cert
 ca_cert_approver: false
+
+# IPv6 single-stack cluster network (experimental), applied before kubelet starts.
+# Defaults follow the uni04delta-ipv6 CI job layout.
+use_ipv6: false
+ipv6_node_ip: "2620:cf:cf:cf02::11"
+ipv6_node_prefix: 64
+ipv6_gateway: "2620:cf:cf:cf02::1"
+# set to "" when the node already has ipv6_node_ip (e.g. SLAAC from the cloud provider)
+ipv6_nm_connection: "Wired connection 1"
+ipv6_cluster_network: "fd01::/48"
+ipv6_cluster_host_prefix: 64
+ipv6_service_network: "2620:cf:cf:cf03::/112"
+# 10th address of ipv6_service_network, the IP the DNS operator gives dns-default
+ipv6_cluster_dns: "2620:cf:cf:cf03::a"
+# Sync MCO MachineConfigs and wait for MachineConfigPools. Enabling this can
+# reboot the node; when false, files are copied directly and MCO may stay degraded.
+ipv6_wait_machine_config: false

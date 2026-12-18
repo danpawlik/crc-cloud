@@ -1,0 +1,421 @@
+---
+# Static pod files and etcd still hold the bundle's IPv4 networks
+# (10.217.0.0/22, 10.217.4.0/23, node IP 192.168.126.11). They are rewritten
+# before the first kubelet start, so the cluster comes up IPv6 single-stack
+# without fighting the IPv4 objects (CNO change guard, ServiceCIDR admission
+# policy, pods with IPv4 annotations).
+- name: Gather service facts
+  ansible.builtin.service_facts:
+
+# Prevent a later run with kubelet stopped from wiping a converted cluster
+- name: Check IPv6 switch marker
+  ansible.builtin.stat:
+    path: /etc/kubernetes/.crc-ipv6-switch-done
+  register: _ipv6_switch_marker
+
+- name: Switch to IPv6 before kubelet starts
+  when:
+    - ansible_facts.services.get('kubelet.service', {}).get('state', 'stopped') != 'running'
+    - not _ipv6_switch_marker.stat.exists
+  become: true
+  block:
+    - name: Find current static pod revisions
+      ansible.builtin.shell: >
+        set -o pipefail;
+        grep -oE '{{ item }}-pod-[0-9]+' /etc/kubernetes/manifests/{{ item }}-pod.yaml | head -1
+      loop:
+        - kube-apiserver
+        - kube-controller-manager
+        - etcd
+      register: _ipv6_revisions
+      changed_when: false
+
+    - name: Set static pod revisions
+      ansible.builtin.set_fact:
+        _ipv6_rev: "{{ dict(_ipv6_revisions.results | map(attribute='item') | zip(_ipv6_revisions.results | map(attribute='stdout'))) }}"
+
+    - name: Set IPv6 service network in kube-apiserver config
+      ansible.builtin.replace:
+        path: "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-apiserver'] }}/configmaps/config/config.yaml"
+        regexp: "{{ item.regexp }}"
+        replace: "{{ item.replace }}"
+      loop:
+        - regexp: '"bindAddress":"0\.0\.0\.0:6443","bindNetwork":"tcp4"'
+          replace: '"bindAddress":"[::]:6443","bindNetwork":"tcp"'
+        - regexp: '"servicesSubnet":"10\.217\.4\.0/23"'
+          replace: '"servicesSubnet":"{{ ipv6_service_network }}"'
+        - regexp: '"restrictedCIDRs":\["10\.217\.0\.0/22","10\.217\.4\.0/23"\]'
+          replace: '"restrictedCIDRs":["{{ ipv6_cluster_network }}","{{ ipv6_service_network }}"]'
+        - regexp: 'https://192\.168\.126\.11:2379'
+          replace: 'https://[{{ ipv6_node_ip }}]:2379'
+
+    - name: Set IPv6 networks in kube-controller-manager config and pod manifests
+      ansible.builtin.replace:
+        path: "{{ item.0 }}"
+        regexp: "{{ item.1.regexp }}"
+        replace: "{{ item.1.replace }}"
+      loop: "{{ _kcm_files | product(_kcm_rules) | list }}"
+      vars:
+        _kcm_res: "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-controller-manager'] }}"
+        _kcm_files:
+          - "{{ _kcm_res }}/configmaps/config/config.yaml"
+          - "{{ _kcm_res }}/kube-controller-manager-pod.yaml"
+          - "{{ _kcm_res }}/configmaps/kube-controller-manager-pod/pod.yaml"
+          - /etc/kubernetes/manifests/kube-controller-manager-pod.yaml
+        _kcm_rules:
+          - regexp: '"cluster-cidr":\["10\.217\.0\.0/22"\]'
+            replace: '"cluster-cidr":["{{ ipv6_cluster_network }}"]'
+          - regexp: '"service-cluster-ip-range":\["10\.217\.4\.0/23"\]'
+            replace: '"service-cluster-ip-range":["{{ ipv6_service_network }}"]'
+          - regexp: '--cluster-cidr=10\.217\.0\.0/22'
+            replace: '--cluster-cidr={{ ipv6_cluster_network }}'
+          - regexp: '--service-cluster-ip-range=10\.217\.4\.0/23'
+            replace: '--service-cluster-ip-range={{ ipv6_service_network }}'
+
+    # etcd-ensure-env-vars requires NODE_crc_IP to equal the pod IP, which
+    # follows the primary node IP
+    - name: Set IPv6 node IP in etcd pod manifests and env
+      ansible.builtin.replace:
+        path: "{{ item.0 }}"
+        regexp: "{{ item.1.regexp }}"
+        replace: "{{ item.1.replace }}"
+      loop: "{{ _etcd_files | product(_etcd_rules) | list }}"
+      vars:
+        _etcd_files:
+          - /etc/kubernetes/manifests/etcd-pod.yaml
+          - "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['etcd'] }}/etcd-pod.yaml"
+          - /etc/kubernetes/static-pod-resources/etcd-certs/configmaps/etcd-scripts/etcd.env
+        _etcd_rules:
+          - regexp: '"name":"NODE_crc_(IP|ETCD_URL_HOST)","value":"192\.168\.126\.11"'
+            replace: '"name":"NODE_crc_\1","value":"[{{ ipv6_node_ip }}]"'
+          - regexp: '^export NODE_crc_(IP|ETCD_URL_HOST)="192\.168\.126\.11"'
+            replace: 'export NODE_crc_\1="[{{ ipv6_node_ip }}]"'
+          - regexp: 'https://0\.0\.0\.0:(2379|2380|9978|9979)'
+            replace: 'https://[::]:\1'
+          - regexp: 'https://192\.168\.126\.11:'
+            replace: 'https://[{{ ipv6_node_ip }}]:'
+
+    - name: Set IPv6 cluster DNS in kubelet config
+      ansible.builtin.replace:
+        path: /etc/kubernetes/kubelet.conf
+        regexp: '^- 10\.217\.4\.10$'
+        replace: "- {{ ipv6_cluster_dns }}"
+
+    # kube-apiserver advertises the first node IP and requires it to match
+    # the service network family; the node must not advertise an IPv4 address
+    - name: Set IPv6 as kubelet node IP
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/kubelet.service.d/80-nodeip.conf
+        content: |
+          [Service]
+          Environment=KUBELET_NODE_IP="{{ ipv6_node_ip }}"
+          Environment=KUBELET_NODE_IPS="{{ ipv6_node_ip }}"
+        mode: "0644"
+      register: _ipv6_nodeip
+
+    - name: Reload systemd
+      when: _ipv6_nodeip.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Configure static IPv6 address
+      when: ipv6_nm_connection | length > 0
+      ansible.builtin.shell: >
+        nmcli connection modify '{{ ipv6_nm_connection }}'
+        ipv6.method manual
+        ipv6.addresses {{ ipv6_node_ip }}/{{ ipv6_node_prefix }}
+        ipv6.gateway {{ ipv6_gateway }};
+        nmcli device reapply "$(nmcli -g GENERAL.DEVICES connection show '{{ ipv6_nm_connection }}')"
+      changed_when: true
+
+    - name: Add IPv6 listener and AAAA records to dnsmasq
+      ansible.builtin.copy:
+        dest: /etc/dnsmasq.d/zz-ipv6.conf
+        content: |
+          listen-address={{ ipv6_node_ip }}
+          address=/apps-crc.testing/{{ ipv6_node_ip }}
+          address=/api.crc.testing/{{ ipv6_node_ip }}
+          address=/api-int.crc.testing/{{ ipv6_node_ip }}
+          address=/{{ ansible_fqdn }}.crc.testing/{{ ipv6_node_ip }}
+          {% if alternative_domain | length > 0 %}
+          address=/apps.{{ eip }}.{{ alternative_domain }}/{{ ipv6_node_ip }}
+          address=/api.{{ eip }}.{{ alternative_domain }}/{{ ipv6_node_ip }}
+          address=/api-int.{{ eip }}.{{ alternative_domain }}/{{ ipv6_node_ip }}
+          {% endif %}
+        mode: "0644"
+      register: _ipv6_dnsmasq
+
+    - name: Restart dnsmasq
+      when: _ipv6_dnsmasq.changed
+      ansible.builtin.systemd:
+        name: dnsmasq
+        state: restarted
+
+    # CoreDNS pods are IPv6-only and forward to the nameservers of the node
+    - name: Set this host IPv6 as first nameserver in /etc/resolv.conf
+      ansible.builtin.lineinfile:
+        path: /etc/resolv.conf
+        line: "nameserver {{ ipv6_node_ip }}"
+        insertbefore: BOF
+
+    - name: Verify old IPv4 values are gone from rewritten config
+      ansible.builtin.shell: |
+        set -eu
+        bad=$(grep -El '10\.217\.(0\.0/22|4\.0/23|4\.10)|192\.168\.126\.11|https://0\.0\.0\.0' \
+          "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-apiserver'] }}/configmaps/config/config.yaml" \
+          "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-controller-manager'] }}/configmaps/config/config.yaml" \
+          "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-controller-manager'] }}/kube-controller-manager-pod.yaml" \
+          "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-controller-manager'] }}/configmaps/kube-controller-manager-pod/pod.yaml" \
+          /etc/kubernetes/manifests/kube-controller-manager-pod.yaml \
+          /etc/kubernetes/manifests/etcd-pod.yaml \
+          "/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['etcd'] }}/etcd-pod.yaml" \
+          /etc/kubernetes/static-pod-resources/etcd-certs/configmaps/etcd-scripts/etcd.env \
+          /etc/kubernetes/kubelet.conf \
+          /etc/systemd/system/kubelet.service.d/80-nodeip.conf || true)
+        if [ -n "$bad" ]; then
+          echo "IPv4 values remain in rewritten configuration:"
+          echo "$bad"
+          exit 1
+        fi
+      changed_when: false
+
+    - name: Verify IPv6 values are present in rewritten config
+      ansible.builtin.shell: |
+        set -eu
+        check() {
+          grep -Fq -- "$2" "$1" || { echo "missing '$2' in $1"; exit 1; }
+        }
+        _kas="/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-apiserver'] }}/configmaps/config/config.yaml"
+        _kcm="/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['kube-controller-manager'] }}"
+        _etcd="/etc/kubernetes/static-pod-resources/{{ _ipv6_rev['etcd'] }}/etcd-pod.yaml"
+        check "$_kas" '"bindAddress":"[::]:6443","bindNetwork":"tcp"'
+        check "$_kas" '"servicesSubnet":"{{ ipv6_service_network }}"'
+        check "$_kas" '"restrictedCIDRs":["{{ ipv6_cluster_network }}","{{ ipv6_service_network }}"]'
+        check "$_kas" 'https://[{{ ipv6_node_ip }}]:2379'
+        check "$_kcm/configmaps/config/config.yaml" '"cluster-cidr":["{{ ipv6_cluster_network }}"]'
+        check "$_kcm/configmaps/config/config.yaml" '"service-cluster-ip-range":["{{ ipv6_service_network }}"]'
+        for f in "$_kcm/kube-controller-manager-pod.yaml" "$_kcm/configmaps/kube-controller-manager-pod/pod.yaml" /etc/kubernetes/manifests/kube-controller-manager-pod.yaml; do
+          check "$f" '--cluster-cidr={{ ipv6_cluster_network }}'
+          check "$f" '--service-cluster-ip-range={{ ipv6_service_network }}'
+        done
+        for f in /etc/kubernetes/manifests/etcd-pod.yaml "$_etcd"; do
+          check "$f" '"name":"NODE_crc_IP","value":"[{{ ipv6_node_ip }}]"'
+          check "$f" '"name":"NODE_crc_ETCD_URL_HOST","value":"[{{ ipv6_node_ip }}]"'
+          check "$f" 'https://[::]:2379'
+          check "$f" 'https://[::]:2380'
+        done
+        check /etc/kubernetes/static-pod-resources/etcd-certs/configmaps/etcd-scripts/etcd.env 'export NODE_crc_IP="[{{ ipv6_node_ip }}]"'
+        check /etc/kubernetes/static-pod-resources/etcd-certs/configmaps/etcd-scripts/etcd.env 'export NODE_crc_ETCD_URL_HOST="[{{ ipv6_node_ip }}]"'
+        check /etc/kubernetes/kubelet.conf '- {{ ipv6_cluster_dns }}'
+        check /etc/systemd/system/kubelet.service.d/80-nodeip.conf 'KUBELET_NODE_IP="{{ ipv6_node_ip }}"'
+        check /etc/systemd/system/kubelet.service.d/80-nodeip.conf 'KUBELET_NODE_IPS="{{ ipv6_node_ip }}"'
+      changed_when: false
+
+    - name: Remove local OVN databases with IPv4 state
+      ansible.builtin.file:
+        path: "/var/lib/ovn-ic/etc/{{ item }}"
+        state: absent
+      loop:
+        - ovnnb_db.db
+        - ovnsb_db.db
+
+    - name: Get etcd image
+      ansible.builtin.command: >
+        jq -r '.spec.containers[] | select(.name=="etcd") | .image'
+        /etc/kubernetes/manifests/etcd-pod.yaml
+      register: _ipv6_etcd_image
+      changed_when: false
+
+    # Services, their IPs and the ServiceCIDR are recreated from the IPv6 flags
+    # and by their owners; pods come back with IPv6 addresses; without the
+    # applied-cluster ConfigMap CNO renders OVN-K config as on a fresh install.
+    - name: Remove IPv4 network state from etcd
+      vars:
+        _etcdctl: podman exec -i crc-ipv6-etcd etcdctl --endpoints http://127.0.0.1:12379
+        _network_key: /kubernetes.io/config.openshift.io/networks/cluster
+      block:
+        - name: Start standalone etcd on localhost
+          ansible.builtin.command: >
+            podman run -d --name crc-ipv6-etcd --net host
+            --security-opt label=disable
+            -v /var/lib/etcd:/var/lib/etcd
+            --entrypoint etcd
+            {{ _ipv6_etcd_image.stdout }}
+            --name crc --data-dir /var/lib/etcd
+            --listen-client-urls http://127.0.0.1:12379
+            --advertise-client-urls http://127.0.0.1:12379
+            --listen-peer-urls http://127.0.0.1:12380
+          changed_when: true
+
+        - name: Wait for standalone etcd
+          ansible.builtin.command: "{{ _etcdctl }} endpoint health"
+          register: _ipv6_etcd_health
+          until: _ipv6_etcd_health.rc == 0
+          retries: 30
+          delay: 2
+          changed_when: false
+
+        # CEO publishes etcd-endpoints from the member peer URL; pods on the
+        # IPv6-only network can't reach the IPv4 one
+        - name: Set IPv6 etcd member peer URL
+          ansible.builtin.shell: >
+            set -o pipefail;
+            {{ _etcdctl }} member update
+            "$({{ _etcdctl }} member list | cut -d, -f1)"
+            --peer-urls='https://[{{ ipv6_node_ip }}]:2380'
+          changed_when: true
+
+        # the CVO Service is restored after kubelet starts (main.yaml); the CVO
+        # then recreates the other Services with IPv6 ClusterIPs
+        - name: Delete Services, their IPs, ServiceCIDRs and pods
+          ansible.builtin.command: "{{ _etcdctl }} del --prefix {{ item }}"
+          loop:
+            - /kubernetes.io/services/specs/
+            - /kubernetes.io/services/endpoints/
+            - /kubernetes.io/endpointslices/
+            - /kubernetes.io/ipaddresses/
+            - /kubernetes.io/servicecidrs/
+            - /kubernetes.io/pods/
+          changed_when: true
+
+        # The bundle node object has the old IPv4 node IP; let kubelet register
+        # a fresh node so early hostNetwork pods do not inherit that IPv4 IP.
+        - name: Delete stale node and node lease from etcd
+          ansible.builtin.command: "{{ _etcdctl }} del {{ item }}"
+          loop:
+            - /kubernetes.io/minions/crc
+            - /kubernetes.io/leases/kube-node-lease/crc
+          changed_when: true
+
+        - name: Delete CNO applied configuration and rendered OVN-K config
+          ansible.builtin.command: "{{ _etcdctl }} del {{ item }}"
+          loop:
+            - /kubernetes.io/configmaps/openshift-network-operator/applied-cluster
+            # otherwise OVN-K starts with the IPv4 config before CNO renders the new one
+            - /kubernetes.io/configmaps/openshift-ovn-kubernetes/ovnkube-config
+          changed_when: true
+
+        - name: Set IPv6 networks in network.config spec and status
+          ansible.builtin.shell: >
+            set -o pipefail;
+            {{ _etcdctl }} get {{ _network_key }} --print-value-only |
+            jq -c
+            --arg cn '{{ ipv6_cluster_network }}'
+            --argjson hp {{ ipv6_cluster_host_prefix }}
+            --arg sn '{{ ipv6_service_network }}'
+            '(.spec, .status) |= (.clusterNetwork = [{"cidr": $cn, "hostPrefix": $hp}] | .serviceNetwork = [$sn])' |
+            {{ _etcdctl }} put {{ _network_key }}
+          changed_when: true
+
+        # The bundle's rendered MachineConfig expects an empty config.json.
+        # Keep every MachineConfig copy aligned with the file written below,
+        # otherwise MCD reports an on-disk mismatch and stops rolling MCO.
+        - name: Set pull secret in MachineConfigs in etcd
+          when: ipv6_wait_machine_config | bool
+          ansible.builtin.shell: |
+            set -eu
+            src="data:,{{ openshift_pull_secret | urlencode }}"
+            for key in $({{ _etcdctl }} get --prefix /kubernetes.io/machineconfiguration.openshift.io/machineconfigs/ --keys-only | grep -v '^$'); do
+              {{ _etcdctl }} get "$key" --print-value-only |
+                jq -c --arg src "$src" '
+                  if (.spec.config.storage.files // [] | any(.path == "/var/lib/kubelet/config.json"))
+                  then (.spec.config.storage.files[] | select(.path == "/var/lib/kubelet/config.json") | .contents.source) = $src
+                  else empty end
+                ' |
+                while IFS= read -r value; do
+                  [ -z "$value" ] || printf '%s' "$value" | {{ _etcdctl }} put "$key"
+                done
+            done
+          no_log: true
+          changed_when: true
+
+        # The rendered MachineConfig carries the old IPv4 clusterDNS; update
+        # all copies so MCD validation matches /etc/kubernetes/kubelet.conf.
+        - name: Set IPv6 cluster DNS in MachineConfigs in etcd
+          when: ipv6_wait_machine_config | bool
+          ansible.builtin.shell: |
+            set -eu
+            for key in $({{ _etcdctl }} get --prefix /kubernetes.io/machineconfiguration.openshift.io/machineconfigs/ --keys-only | grep -v '^$'); do
+              value=$({{ _etcdctl }} get "$key" --print-value-only)
+              new=$(printf '%s' "$value" | python3 -c '
+            import sys, json, base64, urllib.parse
+            old = "- 10.217.4.10"
+            new = "- {{ ipv6_cluster_dns }}"
+            d = json.load(sys.stdin)
+            changed = False
+            for f in d.get("spec", {}).get("config", {}).get("storage", {}).get("files", []):
+                if f.get("path") != "/etc/kubernetes/kubelet.conf":
+                    continue
+                src = f["contents"]["source"]
+                prefix, data = src.split(",", 1)
+                raw = base64.b64decode(data).decode() if ";base64" in prefix else urllib.parse.unquote(data)
+                if old not in raw:
+                    continue
+                raw = raw.replace(old, new)
+                f["contents"]["source"] = (
+                    prefix + "," + base64.b64encode(raw.encode()).decode()
+                    if ";base64" in prefix
+                    else prefix + "," + urllib.parse.quote(raw, safe="")
+                )
+                changed = True
+            if changed:
+                print(json.dumps(d, separators=(",", ":")))
+            ')
+              [ -z "$new" ] || printf '%s' "$new" | {{ _etcdctl }} put "$key"
+            done
+          changed_when: true
+      always:
+        - name: Stop standalone etcd
+          ansible.builtin.command: podman rm -f crc-ipv6-etcd
+          changed_when: true
+
+    # The bundle ships an empty config.json; MCO sync is too late for early
+    # registry pulls, so write the secret directly and keep etcd in sync above
+    - name: Set pull secret for kubelet
+      ansible.builtin.copy:
+        dest: /var/lib/kubelet/config.json
+        content: "{{ openshift_pull_secret }}"
+        mode: "0600"
+      no_log: true
+
+    # MCD validates on-disk files against this local cache from the bundle,
+    # not only against the MachineConfig objects in etcd
+    - name: Sync pull secret and IPv6 cluster DNS in MCD current config
+      when: ipv6_wait_machine_config | bool
+      ansible.builtin.shell: |
+        set -eu
+        python3 - <<'PY'
+        import json, base64, urllib.parse
+        path = "/etc/machine-config-daemon/currentconfig"
+        with open(path) as fh:
+            d = json.load(fh)
+        secret = {{ openshift_pull_secret | to_json }}
+        changed = False
+        for f in d.get("spec", {}).get("config", {}).get("storage", {}).get("files", []):
+            p = f.get("path")
+            prefix, data = f["contents"]["source"].split(",", 1)
+            if p == "/var/lib/kubelet/config.json":
+                f["contents"]["source"] = "data:," + urllib.parse.quote(secret, safe="")
+                changed = True
+            elif p == "/etc/kubernetes/kubelet.conf":
+                raw = base64.b64decode(data).decode() if ";base64" in prefix else urllib.parse.unquote(data)
+                if "- 10.217.4.10" in raw:
+                    raw = raw.replace("- 10.217.4.10", "- {{ ipv6_cluster_dns }}")
+                    f["contents"]["source"] = (
+                        prefix + "," + base64.b64encode(raw.encode()).decode()
+                        if ";base64" in prefix
+                        else prefix + "," + urllib.parse.quote(raw, safe="")
+                    )
+                    changed = True
+        if changed:
+            with open(path, "w") as fh:
+                json.dump(d, fh, separators=(",", ":"))
+        PY
+      no_log: true
+      changed_when: true
+
+    - name: Mark IPv6 switch as done
+      ansible.builtin.copy:
+        dest: /etc/kubernetes/.crc-ipv6-switch-done
+        content: ""
+        mode: "0600"

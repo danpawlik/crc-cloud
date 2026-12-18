@@ -71,3 +71,31 @@ on the remote CRC host:
 ```shell
 sudo podman logs -f crc-cloud-bootstrap
 ```
+
+## IPv6 single-stack cluster network (experimental)
+
+Set `use_ipv6: true` to switch the cluster network to IPv6 single-stack
+before kubelet starts for the first time. The default addressing follows
+the uni04delta-ipv6 CI job: pods `fd01::/48`, services `2620:cf:cf:cf03::/112`,
+node `2620:cf:cf:cf02::11/64`. See the `ipv6_*` variables in
+`roles/deploy-crc-cloud/defaults/main.yaml`.
+
+The role rewrites the static pod configuration and node/kubelet files,
+then removes the IPv4 Services, pods and network state from etcd with a
+temporary etcd container, so the cluster comes up IPv6-only. It restores
+the cluster-version-operator Service after kubelet starts, because the
+CVO cannot run without its serving cert and is what recreates the remaining
+Services with IPv6 ClusterIPs. It writes the pull secret directly to
+`/var/lib/kubelet/config.json`. dnsmasq also gets AAAA records for the
+alternative domain so IPv6-only pods can reach the auth and console routes.
+It runs only on a fresh VM: when kubelet is already running, the step
+is skipped. A marker file prevents a later run with kubelet stopped from
+repeating the destructive etcd cleanup. At the end the role checks that
+Services and Pods have no IPv4 addresses.
+
+Set `ipv6_wait_machine_config: true` to also patch MachineConfig objects and
+MCD's local currentconfig and wait for all ClusterOperators and
+MachineConfigPools. That keeps MCO healthy but can reboot the node during the
+run. With the default `false`, MCO is not synced and may stay degraded.
+
+Pods get no IPv4 connectivity; IPv4-only endpoints need NAT64.

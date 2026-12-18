@@ -10,8 +10,47 @@
 - name: Setup dnsmasq
   ansible.builtin.include_tasks: dnsmasq.yaml
 
+- name: Switch cluster network to IPv6
+  when: use_ipv6 | bool
+  ansible.builtin.include_tasks: ipv6.yaml
+
 - name: Start kubelet
   ansible.builtin.include_tasks: kubelet.yaml
+
+# The IPv6 switch deletes every Service; without its serving cert secret the
+# CVO pod cannot start, and the CVO is what recreates the other Services
+- name: Restore cluster-version-operator Service
+  when: use_ipv6 | bool
+  ansible.builtin.shell: |
+    oc apply -f - <<'EOF'
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: cluster-version-operator
+      namespace: openshift-cluster-version
+      labels:
+        k8s-app: cluster-version-operator
+      annotations:
+        service.beta.openshift.io/serving-cert-secret-name: cluster-version-operator-serving-cert
+    spec:
+      selector:
+        k8s-app: cluster-version-operator
+      ports:
+        - name: https
+          port: 9099
+          targetPort: 9099
+    EOF
+  register: _cvo_service
+  retries: 30
+  delay: 10
+  until: _cvo_service.rc == 0
+  changed_when: "'created' in _cvo_service.stdout or 'configured' in _cvo_service.stdout"
+
+# Keep the global pull secret in sync with the file written by the IPv6 setup;
+# MCO renders the same file content from this secret
+- name: Patch pull secret after API starts
+  when: use_ipv6 | bool
+  ansible.builtin.include_tasks: patch_pull_secret.yaml
 
 - name: Replace default pubkey
   ansible.builtin.include_tasks: pubkey.yaml
@@ -71,3 +110,7 @@
 - name: Get console route
   when: alternative_domain | length > 0
   ansible.builtin.include_tasks: console_route.yaml
+
+- name: Verify IPv6 cluster state
+  when: use_ipv6 | bool
+  ansible.builtin.include_tasks: verify_ipv6_cluster.yaml
